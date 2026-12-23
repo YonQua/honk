@@ -140,7 +140,8 @@ impl std::ops::AddAssign for RetireCounts {
 /// Per-request result of `retire_batch`. `NotRun` is the pre-filled value and
 /// survives only where the batch failed first, so it is never settled.
 /// `ConnRetired` means this request physically deleted the flow's conn entry;
-/// `Done(Applied)` acknowledges only auxiliary retirement, not a conn deletion.
+/// `Done(Applied)` acknowledges auxiliary retirement or the handoff of a
+/// closing TCP socket to expiry. Neither counts as a conn deletion.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum RetireOutcome {
     #[default]
@@ -151,7 +152,7 @@ pub enum RetireOutcome {
 
 impl RetireOutcome {
     /// The requested owner is gone: removed, already absent, or replaced by a
-    /// newer incarnation that retirement must not touch.
+    /// newer incarnation, or released to the kernel for final TCP shutdown.
     pub fn settled(self) -> bool {
         use UdpDecisionCommitResult::*;
         matches!(
@@ -425,6 +426,14 @@ pub(crate) fn plan_retirement(
             owners.redirect,
         ) {
             return Err(TokenMismatch);
+        }
+        // The relay can finish before the peer ACKs our FIN. Preserve the
+        // matching conn and its auxiliaries together until normal expiry.
+        // A new SYN still goes through the existing socket-owner checks.
+        if matches!(kind, RetireKind::Tcp { .. })
+            && state.state == honk_ebpf_common::conn::TcpState::TcpStateClosing as u8
+        {
+            return Ok(RetirePlan::auxiliary(Applied));
         }
         Ok(RetirePlan {
             handoff: owners.handoff.is_some(),

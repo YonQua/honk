@@ -215,7 +215,7 @@ impl RealEbpfBackend {
                 return Ok(());
             }
             let mut keys = Vec::with_capacity(requests.len());
-            for request in requests {
+            for (request, outcome) in requests.iter().zip(outcomes.iter_mut()) {
                 anyhow::ensure!(
                     request.key.padding == [0; 3]
                         && matches!(request.key.l4proto, IPPROTO_TCP | IPPROTO_UDP),
@@ -227,6 +227,19 @@ impl RealEbpfBackend {
                             request.key.l4proto == IPPROTO_TCP && incarnation != 0,
                             "invalid TCP retirement owner"
                         );
+                        // A fence can discard the final ACK even when no deletion
+                        // follows. A matching closing flow only needs expiry.
+                        if self
+                            .flow_lookup::<_, ConnState>("CONN_STATE_MAP", &request.key)?
+                            .is_some_and(|state| {
+                                state.incarnation == incarnation
+                                    && state.state
+                                        == honk_ebpf_common::conn::TcpState::TcpStateClosing as u8
+                            })
+                        {
+                            *outcome = UdpDecisionCommitResult::Applied.into();
+                            continue;
+                        }
                         0
                     }
                     RetireKind::Udp {
@@ -250,9 +263,14 @@ impl RealEbpfBackend {
                 };
                 keys.push((request.key, token));
             }
-            self.with_retirement_fences(&keys[..requests.len()], |backend| {
+            if keys.is_empty() {
+                return Ok(());
+            }
+            self.with_retirement_fences(&keys, |backend| {
                 for (request, outcome) in requests.iter().zip(outcomes) {
-                    *outcome = backend.retire_one(request, &mut counts)?;
+                    if matches!(outcome, RetireOutcome::NotRun) {
+                        *outcome = backend.retire_one(request, &mut counts)?;
+                    }
                 }
                 Ok(())
             })
