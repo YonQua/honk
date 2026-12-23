@@ -1,0 +1,46 @@
+diff --git a/crates/honk-core/src/dns/transport/idle_pool.rs b/crates/honk-core/src/dns/transport/idle_pool.rs
+index 2c3069e..c695890 100644
+--- a/crates/honk-core/src/dns/transport/idle_pool.rs
++++ b/crates/honk-core/src/dns/transport/idle_pool.rs
+@@ -101,6 +101,7 @@ pub(super) async fn close_idle_pool<S>(
+ 
+ pub trait StreamDialect: Send + Sync {
+     const LABEL: &'static str;
++    const RESET_STALE_POOL: bool = false;
+     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
+ 
+     fn dial(
+@@ -154,7 +155,24 @@ impl<D: StreamDialect> StreamPool<D> {
+             D::LABEL,
+             query.0,
+             |reporter| async move { self.exchange_once(query, reporter.as_ref(), routed).await },
+-            |_| async {},
++            |error| {
++                // A peer may expire multiple idle streams together. Do not spend
++                // the only retry on another connection from the same stale pool.
++                if D::RESET_STALE_POOL
++                    && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
++                        matches!(
++                            e.kind(),
++                            std::io::ErrorKind::UnexpectedEof
++                                | std::io::ErrorKind::BrokenPipe
++                                | std::io::ErrorKind::ConnectionReset
++                                | std::io::ErrorKind::ConnectionAborted
++                        )
++                    })
++                {
++                    self.idle.lock().clear();
++                }
++                std::future::ready(())
++            },
+             feedback,
+             route,
+             retry,
+@@ -198,6 +216,7 @@ pub struct PlainTcp;
+ 
+ impl StreamDialect for PlainTcp {
+     const LABEL: &'static str = "TCP DNS";
++    const RESET_STALE_POOL: bool = true;
+     type Stream = Box<dyn crate::proxy::AsyncReadWrite>;
+ 
+     async fn dial(&self, dial: &DialContext, _routed: bool) -> anyhow::Result<Self::Stream> {

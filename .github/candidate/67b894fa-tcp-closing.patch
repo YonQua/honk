@@ -1,0 +1,88 @@
+diff --git a/crates/honk-core/src/ebpf/real/retirement.rs b/crates/honk-core/src/ebpf/real/retirement.rs
+index f65bc57..412bc58 100644
+--- a/crates/honk-core/src/ebpf/real/retirement.rs
++++ b/crates/honk-core/src/ebpf/real/retirement.rs
+@@ -215,7 +215,7 @@ impl RealEbpfBackend {
+                 return Ok(());
+             }
+             let mut keys = Vec::with_capacity(requests.len());
+-            for request in requests {
++            for (request, outcome) in requests.iter().zip(outcomes.iter_mut()) {
+                 anyhow::ensure!(
+                     request.key.padding == [0; 3]
+                         && matches!(request.key.l4proto, IPPROTO_TCP | IPPROTO_UDP),
+@@ -227,6 +227,19 @@ impl RealEbpfBackend {
+                             request.key.l4proto == IPPROTO_TCP && incarnation != 0,
+                             "invalid TCP retirement owner"
+                         );
++                        // A fence can discard the final ACK even when no deletion
++                        // follows. A matching closing flow only needs expiry.
++                        if self
++                            .flow_lookup::<_, ConnState>("CONN_STATE_MAP", &request.key)?
++                            .is_some_and(|state| {
++                                state.incarnation == incarnation
++                                    && state.state
++                                        == honk_ebpf_common::conn::TcpState::TcpStateClosing as u8
++                            })
++                        {
++                            *outcome = UdpDecisionCommitResult::Applied.into();
++                            continue;
++                        }
+                         0
+                     }
+                     RetireKind::Udp {
+@@ -250,9 +263,14 @@ impl RealEbpfBackend {
+                 };
+                 keys.push((request.key, token));
+             }
+-            self.with_retirement_fences(&keys[..requests.len()], |backend| {
++            if keys.is_empty() {
++                return Ok(());
++            }
++            self.with_retirement_fences(&keys, |backend| {
+                 for (request, outcome) in requests.iter().zip(outcomes) {
+-                    *outcome = backend.retire_one(request, &mut counts)?;
++                    if matches!(outcome, RetireOutcome::NotRun) {
++                        *outcome = backend.retire_one(request, &mut counts)?;
++                    }
+                 }
+                 Ok(())
+             })
+diff --git a/crates/honk-core/src/ebpf/retirement.rs b/crates/honk-core/src/ebpf/retirement.rs
+index 959cd25..7fa930c 100644
+--- a/crates/honk-core/src/ebpf/retirement.rs
++++ b/crates/honk-core/src/ebpf/retirement.rs
+@@ -140,7 +140,8 @@ impl std::ops::AddAssign for RetireCounts {
+ /// Per-request result of `retire_batch`. `NotRun` is the pre-filled value and
+ /// survives only where the batch failed first, so it is never settled.
+ /// `ConnRetired` means this request physically deleted the flow's conn entry;
+-/// `Done(Applied)` acknowledges only auxiliary retirement, not a conn deletion.
++/// `Done(Applied)` acknowledges auxiliary retirement or the handoff of a
++/// closing TCP socket to expiry. Neither counts as a conn deletion.
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub enum RetireOutcome {
+     #[default]
+@@ -151,7 +152,7 @@ pub enum RetireOutcome {
+ 
+ impl RetireOutcome {
+     /// The requested owner is gone: removed, already absent, or replaced by a
+-    /// newer incarnation that retirement must not touch.
++    /// newer incarnation, or released to the kernel for final TCP shutdown.
+     pub fn settled(self) -> bool {
+         use UdpDecisionCommitResult::*;
+         matches!(
+@@ -426,6 +427,14 @@ pub(crate) fn plan_retirement(
+         ) {
+             return Err(TokenMismatch);
+         }
++        // The relay can finish before the peer ACKs our FIN. Preserve the
++        // matching conn and its auxiliaries together until normal expiry.
++        // A new SYN still goes through the existing socket-owner checks.
++        if matches!(kind, RetireKind::Tcp { .. })
++            && state.state == honk_ebpf_common::conn::TcpState::TcpStateClosing as u8
++        {
++            return Ok(RetirePlan::auxiliary(Applied));
++        }
+         Ok(RetirePlan {
+             handoff: owners.handoff.is_some(),
+             redirect: owners.redirect.is_some(),
